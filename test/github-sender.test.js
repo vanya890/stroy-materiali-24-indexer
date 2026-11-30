@@ -10,10 +10,14 @@ import {
   KEY_STATUS_KEY,
   LAST_SUBMISSION_KEY,
   GITHUB_LEASE_KEY,
+  GITHUB_DISPATCH_KEY,
+  GITHUB_DISPATCH_URL,
+  GITHUB_DISPATCH_RETRY_MS,
   GITHUB_JWKS_KEY,
   verifyGitHubOIDCToken,
   claimIndexNowBatch,
   acknowledgeIndexNowBatch,
+  dispatchGitHubWorkflow,
   syncOnce,
 } from "../src/index.js";
 import worker from "../src/index.js";
@@ -265,4 +269,116 @@ test("GitHub sender advances multi-batch jobs without repeating an accepted firs
   }, NOW + 3000);
   assert.equal(secondAck.status, "submitted");
   assert.equal(secondAck.acceptedUrlCount, 10_001);
+});
+
+test("Cloudflare dispatches GitHub Actions only once for a pending batch", async () => {
+  const job = pendingJob();
+  const state = createKV({ [PENDING_JOB_KEY]: JSON.stringify(job) });
+  const calls = [];
+  const env = { STATE: state, GITHUB_DISPATCH_TOKEN: "test-token" };
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    return new Response(null, { status: 204 });
+  };
+
+  const first = await dispatchGitHubWorkflow(env, fetchImpl, NOW);
+  assert.equal(first.status, "dispatched");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, GITHUB_DISPATCH_URL);
+  assert.equal(calls[0].options.method, "POST");
+  assert.equal(calls[0].options.headers.Authorization, "Bearer test-token");
+  assert.deepEqual(JSON.parse(calls[0].options.body), { ref: "main" });
+  const saved = JSON.parse(state.values.get(GITHUB_DISPATCH_KEY));
+  assert.equal(saved.status, "dispatched");
+  assert.equal(saved.jobId, String(job.createdAt));
+  assert.equal(saved.batchIndex, 0);
+  assert.equal(saved.nextAttemptAt, NOW + GITHUB_DISPATCH_RETRY_MS);
+
+  const second = await dispatchGitHubWorkflow(env, fetchImpl, NOW + 1000);
+  assert.equal(second.status, "dispatch_deferred");
+  assert.equal(calls.length, 1);
+});
+
+test("Cloudflare dispatches the next batch as soon as the batch cursor advances", async () => {
+  const job = pendingJob(Array.from({ length: 10_001 }, (_, index) => "https://stroy-materiali-24.ru/" + index));
+  const state = createKV({ [PENDING_JOB_KEY]: JSON.stringify(job) });
+  const env = { STATE: state, GITHUB_DISPATCH_TOKEN: "test-token" };
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response(null, { status: 204 });
+  };
+
+  await dispatchGitHubWorkflow(env, fetchImpl, NOW);
+  job.batchIndex = 1;
+  await state.put(PENDING_JOB_KEY, JSON.stringify(job));
+  const result = await dispatchGitHubWorkflow(env, fetchImpl, NOW + 1000);
+  assert.equal(result.status, "dispatched");
+  assert.equal(result.batchIndex, 1);
+  assert.equal(calls, 2);
+});
+
+test("Cloudflare does not dispatch while a GitHub sender lease is active", async () => {
+  const job = pendingJob();
+  const state = createKV({
+    [PENDING_JOB_KEY]: JSON.stringify(job),
+    [GITHUB_LEASE_KEY]: JSON.stringify({ id: "active", expiresAt: NOW + 60_000 }),
+  });
+  const result = await dispatchGitHubWorkflow({
+    STATE: state,
+    GITHUB_DISPATCH_TOKEN: "test-token",
+  }, async () => {
+    throw new Error("An active lease must prevent another dispatch");
+  }, NOW);
+  assert.equal(result.status, "leased");
+});
+
+test("Cloudflare respects GitHub Retry-After when workflow dispatch is rate limited", async () => {
+  const job = pendingJob();
+  const state = createKV({ [PENDING_JOB_KEY]: JSON.stringify(job) });
+  const result = await dispatchGitHubWorkflow({
+    STATE: state,
+    GITHUB_DISPATCH_TOKEN: "test-token",
+  }, async () => new Response("rate limited", {
+    status: 429,
+    headers: { "retry-after": "120" },
+  }), NOW);
+  assert.equal(result.status, "dispatch_retry_scheduled");
+  assert.equal(result.httpStatus, 429);
+  assert.equal(result.retryAt, NOW + 120_000);
+  assert.equal(JSON.parse(state.values.get(GITHUB_DISPATCH_KEY)).status, "failed");
+});
+
+test("Cloudflare keeps the current queue intact when the GitHub dispatch token is not configured", async () => {
+  const job = pendingJob();
+  const state = createKV({ [PENDING_JOB_KEY]: JSON.stringify(job) });
+  const result = await dispatchGitHubWorkflow({ STATE: state }, async () => {
+    throw new Error("No token should mean no outbound request");
+  }, NOW);
+  assert.equal(result.status, "dispatch_unconfigured");
+  assert.equal(state.values.has(PENDING_JOB_KEY), true);
+  assert.equal(state.values.has(GITHUB_DISPATCH_KEY), false);
+});
+
+test("Cloudflare scheduled handler triggers GitHub Actions when a pending batch exists", async () => {
+  const job = pendingJob();
+  const state = createKV({ [PENDING_JOB_KEY]: JSON.stringify(job) });
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await worker.scheduled({}, {
+      STATE: state,
+      INDEXNOW_SENDER: "github",
+      GITHUB_DISPATCH_TOKEN: "test-token",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, GITHUB_DISPATCH_URL);
+  assert.equal(JSON.parse(state.values.get(GITHUB_DISPATCH_KEY)).status, "dispatched");
 });

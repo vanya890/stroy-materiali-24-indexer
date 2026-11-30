@@ -23,6 +23,11 @@ export const GITHUB_REPOSITORY = "vanya890/stroy-materiali-24-indexer";
 export const GITHUB_REPOSITORY_ID = "1478002106";
 export const GITHUB_OWNER_ID = "19227465";
 export const GITHUB_WORKFLOW_REF = GITHUB_REPOSITORY + "/.github/workflows/indexnow-sender.yml@refs/heads/main";
+export const GITHUB_DISPATCH_KEY = "github:dispatch-state";
+export const GITHUB_DISPATCH_URL = "https://api.github.com/repos/" + GITHUB_REPOSITORY + "/actions/workflows/indexnow-sender.yml/dispatches";
+export const GITHUB_DISPATCH_RETRY_MS = 6 * 60 * 1000;
+export const GITHUB_DISPATCH_BACKOFF_BASE_MS = 60 * 1000;
+export const GITHUB_DISPATCH_BACKOFF_MAX_MS = 30 * 60 * 1000;
 export const GITHUB_LEASE_MS = 4 * 60 * 1000;
 export const GITHUB_JWKS_CACHE_MS = 6 * 60 * 60 * 1000;
 
@@ -406,6 +411,7 @@ async function finishPendingJob(state, job) {
     Number(job.targetNextPollAt) || null,
   );
   await state.delete(PENDING_JOB_KEY);
+  await state.delete(GITHUB_DISPATCH_KEY);
   await state.delete(GITHUB_LEASE_KEY);
   await state.delete(COOLDOWN_KEY);
   await state.delete(RETRY_STATE_KEY);
@@ -523,6 +529,131 @@ async function loadGitHubJwks(state, fetchImpl, now = Date.now()) {
   return jwks;
 }
 
+/**
+ * Trigger the sender workflow only when a pending batch needs processing.
+ * The dispatch checkpoint prevents every minute Cron tick from creating a
+ * duplicate workflow while GitHub is starting the previous run.
+ */
+export async function dispatchGitHubWorkflow(env, fetchImpl = fetch, now = Date.now()) {
+  const state = env?.STATE;
+  if (!state) throw new Error("Missing Cloudflare KV binding: STATE");
+  if (typeof env.GITHUB_DISPATCH_TOKEN !== "string" || !env.GITHUB_DISPATCH_TOKEN.trim()) {
+    return { status: "dispatch_unconfigured" };
+  }
+
+  const cooldownUntil = Number(await state.get(COOLDOWN_KEY));
+  if (Number.isFinite(cooldownUntil) && cooldownUntil > now) {
+    return { status: "cooldown", retryAt: cooldownUntil };
+  }
+
+  const pendingRaw = await state.get(PENDING_JOB_KEY);
+  if (pendingRaw === null) {
+    await state.delete(GITHUB_DISPATCH_KEY);
+    return { status: "idle" };
+  }
+  const job = parsePendingJob(pendingRaw);
+
+  const leaseRaw = await state.get(GITHUB_LEASE_KEY);
+  if (leaseRaw) {
+    try {
+      const lease = JSON.parse(leaseRaw);
+      if (Number(lease.expiresAt) > now) {
+        return { status: "leased", retryAt: lease.expiresAt };
+      }
+    } catch {
+      // Ignore malformed leases; claimIndexNowBatch will replace them.
+    }
+  }
+
+  let previous = {};
+  const previousRaw = await state.get(GITHUB_DISPATCH_KEY);
+  if (previousRaw) {
+    try {
+      previous = JSON.parse(previousRaw) || {};
+    } catch {
+      previous = {};
+    }
+  }
+
+  const jobId = String(job.createdAt);
+  const sameBatch = previous.jobId === jobId && previous.batchIndex === job.batchIndex;
+  if (sameBatch && Number(previous.nextAttemptAt) > now) {
+    return { status: "dispatch_deferred", retryAt: Number(previous.nextAttemptAt) };
+  }
+
+  const attempt = sameBatch ? Math.max(0, Number(previous.attempt) || 0) + 1 : 1;
+  const dispatchState = {
+    version: 1,
+    jobId,
+    batchIndex: job.batchIndex,
+    attempt,
+    status: "dispatching",
+    requestedAt: now,
+    nextAttemptAt: now + GITHUB_DISPATCH_RETRY_MS,
+  };
+  // Persist the guard before calling GitHub. If the Worker is interrupted
+  // after this write, the next Cron tick retries after the guard expires.
+  await state.put(GITHUB_DISPATCH_KEY, JSON.stringify(dispatchState));
+
+  let response;
+  try {
+    response = await fetchImpl(GITHUB_DISPATCH_URL, {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: "Bearer " + env.GITHUB_DISPATCH_TOKEN.trim(),
+        "X-GitHub-Api-Version": "2026-03-10",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ ref: "main" }),
+    });
+  } catch (error) {
+    const delayMs = Math.min(
+      GITHUB_DISPATCH_BACKOFF_BASE_MS * (2 ** Math.min(attempt - 1, 10)),
+      GITHUB_DISPATCH_BACKOFF_MAX_MS,
+    );
+    dispatchState.status = "failed";
+    dispatchState.error = String(error.message || error).slice(0, 300);
+    dispatchState.nextAttemptAt = now + delayMs;
+    await state.put(GITHUB_DISPATCH_KEY, JSON.stringify(dispatchState));
+    return { status: "dispatch_retry_scheduled", retryAt: dispatchState.nextAttemptAt, attempt };
+  }
+
+  if (response.status !== 204) {
+    const retryAfter = response.headers.get("retry-after");
+    const serverDelay = parseRetryAfter(retryAfter, now) || 0;
+    const backoffDelay = Math.min(
+      GITHUB_DISPATCH_BACKOFF_BASE_MS * (2 ** Math.min(attempt - 1, 10)),
+      GITHUB_DISPATCH_BACKOFF_MAX_MS,
+    );
+    const delayMs = Math.max(backoffDelay, serverDelay);
+    const responseText = await response.text().catch(() => "");
+    dispatchState.status = "failed";
+    dispatchState.httpStatus = response.status;
+    dispatchState.error = String(responseText).slice(0, 300);
+    dispatchState.nextAttemptAt = now + delayMs;
+    await state.put(GITHUB_DISPATCH_KEY, JSON.stringify(dispatchState));
+    console.error(JSON.stringify({
+      event: "github_workflow_dispatch_failed",
+      httpStatus: response.status,
+      attempt,
+      retryAt: new Date(dispatchState.nextAttemptAt).toISOString(),
+    }));
+    return { status: "dispatch_retry_scheduled", httpStatus: response.status, retryAt: dispatchState.nextAttemptAt, attempt };
+  }
+
+  dispatchState.status = "dispatched";
+  dispatchState.dispatchedAt = now;
+  await state.put(GITHUB_DISPATCH_KEY, JSON.stringify(dispatchState));
+  console.log(JSON.stringify({
+    event: "github_workflow_dispatched",
+    jobId,
+    batchIndex: job.batchIndex,
+    attempt,
+  }));
+  return { status: "dispatched", jobId, batchIndex: job.batchIndex, attempt };
+}
+
 async function authorizeGitHubRequest(request, state, fetchImpl) {
   const authorization = request.headers.get("authorization") || "";
   const match = /^Bearer\s+(.+)$/i.exec(authorization);
@@ -631,6 +762,7 @@ export async function acknowledgeIndexNowBatch(env, payload, now = Date.now()) {
     job.batchIndex += 1;
     job.responseStatuses.push(status);
     job.lastBatchAcceptedAt = now;
+    await state.delete(GITHUB_DISPATCH_KEY);
     await state.put(PENDING_JOB_KEY, JSON.stringify(job));
     await state.delete(GITHUB_LEASE_KEY);
 
@@ -659,6 +791,7 @@ export async function acknowledgeIndexNowBatch(env, payload, now = Date.now()) {
 
   const retry = await applyRetryPolicy(state, error);
   await state.delete(GITHUB_LEASE_KEY);
+  await state.delete(GITHUB_DISPATCH_KEY);
   return { status: "retry_scheduled", retry };
 }
 
@@ -960,7 +1093,7 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/healthz") {
       return Response.json(
-        { ok: true, service: "insales-indexnow", cron: "* * * * *", sender: env?.INDEXNOW_SENDER === "github" ? "github-actions" : "cloudflare" },
+        { ok: true, service: "insales-indexnow", cron: "* * * * *", sender: env?.INDEXNOW_SENDER === "github" ? "github-actions" : "cloudflare", trigger: env?.GITHUB_DISPATCH_TOKEN ? "cloudflare-workflow-dispatch" : "scheduled-fallback" },
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -969,6 +1102,15 @@ export default {
 
   async scheduled(_controller, env) {
     const result = await syncOnce(env);
+    if (
+      env?.INDEXNOW_SENDER === "github" &&
+      (result.status === "queued" || result.status === "pending_external")
+    ) {
+      const dispatch = await dispatchGitHubWorkflow(env);
+      if (!["dispatch_deferred", "leased", "cooldown", "dispatch_unconfigured", "idle"].includes(dispatch.status)) {
+        console.log(JSON.stringify({ event: "github_workflow_dispatch_state", ...dispatch }));
+      }
+    }
     if (result.status === "baseline_initialized") {
       console.log(JSON.stringify({
         event: "indexnow_baseline_initialized",

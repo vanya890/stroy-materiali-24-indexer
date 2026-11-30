@@ -16,10 +16,10 @@ Notify IndexNow participants about real InSales content changes without repeated
 8. Later snapshots are compared with the stored URL -> `lastmod` map. New and lastmod-changed URLs are queued; URLs absent from a valid current Sitemap are queued as deletion notifications.
 9. URLs are normalized by the WHATWG URL parser, which percent-encodes non-ASCII path/query characters.
 10. The pending job is persisted before any submission. One batch contains at most 10,000 URLs.
-11. GitHub Actions runs every five minutes (or manually), obtains a short-lived GitHub OIDC token, and calls the Worker claim endpoint.
-12. The Worker verifies the token signature against GitHub OIDC JWKS and validates the exact repository name and immutable repository ID, `main` ref, workflow file, subject and audience. No shared secret or PAT is stored.
+11. When a pending job or next batch is ready, the Cloudflare Worker calls GitHub REST API `workflow_dispatch`. GitHub Actions obtains a short-lived OIDC token and calls the Worker claim endpoint. The five-minute GitHub schedule is retained only as a temporary fallback until `GITHUB_DISPATCH_TOKEN` is configured.
+12. The Worker verifies the token signature against GitHub OIDC JWKS and validates the exact repository name and immutable repository ID, `main` ref, workflow file, subject and audience. The reverse GitHub-to-Worker path uses OIDC and does not need a shared bearer secret.
 13. The Worker returns one leased batch. The GitHub-hosted runner sends the IndexNow POST, then acknowledges the HTTP result to the Worker.
-14. On HTTP 200/202, the Worker advances the persisted batch cursor. On 429 or another failure, it preserves the pending batch and applies the existing Retry-After/backoff policy.
+14. On HTTP 200/202, the Worker advances the persisted batch cursor and clears the previous dispatch checkpoint. The next minute Cron tick triggers the next batch. On 429 or another failure, it preserves the pending batch, clears the dispatch checkpoint and applies the existing Retry-After/backoff policy.
 15. After all batches receive protocol acceptance (200 or 202), the Worker commits the new snapshot and its ETag or five-minute fallback polling deadline. `Last-Modified` is stored for diagnostics only.
 
 ## IndexNow response semantics
@@ -45,18 +45,20 @@ Workers KV namespace: `insales-indexnow-state`.
 - `indexnow:key-status`: `not_tested` after baseline, `verified` after HTTP 200, or `pending` after HTTP 202.
 - `indexnow:last-submission`: accepted URL count, batch count, timestamp and HTTP statuses.
 - `indexnow:github-lease`: one active GitHub sender lease with job id, batch index and expiry.
+- `github:dispatch-state`: job ID, batch index, attempt count, dispatch status and next retry time, preventing repeated workflow dispatches on each minute Cron tick.
 - `github:oidc:jwks`: cached public signing keys used to validate GitHub Actions OIDC tokens.
 
 ## Retry behavior and recovery
 
-All retry deadlines are persisted, so minute Cron ticks and five-minute GitHub Actions runs do not produce repeated requests during cooldown.
+All retry deadlines are persisted. The minute Cloudflare Cron continues Sitemap discovery, but GitHub Actions is triggered only when a pending batch is ready. A dispatch checkpoint prevents repeated workflow runs while GitHub starts or processes the current batch.
 
 - 429: 15-minute base, then exponential backoff (30 minutes, 1 hour, 2 hours, etc.) capped at 24 hours. A longer server `Retry-After` always wins.
 - Network failures and HTTP 408/425/5xx: 2-minute base, exponential to a 1-hour cap.
 - Permanent request/configuration failures: 6-hour base, exponential to a 24-hour cap.
 - A per-class failure counter resets after more than 24 hours without another failure of that class.
 - Baseline-only Sitemap processing does not clear an expired retry counter or cooldown. Rate-limit history is cleared only after an IndexNow batch is accepted.
-- A sender lease lasts four minutes. GitHub Actions has a three-minute job timeout and serializes runs with workflow concurrency. If a runner disappears before acknowledgement, the lease expires and a later run can reclaim the same batch.
+- A sender lease lasts four minutes. GitHub Actions has a three-minute job timeout and serializes runs with workflow concurrency. If a runner disappears before acknowledgement, the lease expires and a later Cloudflare Cron tick can dispatch a replacement run.
+- GitHub workflow dispatch requests use a repository-scoped Fine-grained PAT stored only as the Cloudflare Worker Secret `GITHUB_DISPATCH_TOKEN`. The required GitHub permission is `Actions: write`; the token is not stored in Git or exposed to the Action runner.
 - If IndexNow accepted a request but the acknowledgement could not be persisted, a later run can submit that batch again. Delivery is at-least-once, not strict exactly-once.
 
 Workers KV is eventually consistent across edge locations (changes may take 60 seconds or more to propagate). The GitHub Actions concurrency group prevents overlapping sender workflows, but it does not turn KV into a globally transactional database. A Durable Object coordinator is the next step if strict global serialization is required.
@@ -76,7 +78,8 @@ Workers KV is eventually consistent across edge locations (changes may take 60 s
 - The key is not duplicated into Worker settings, source code, or a Cloudflare Secret.
 - `GET /healthz` exposes only service health and sender mode.
 - `POST /github/claim` and `POST /github/ack` are protected by GitHub Actions OIDC. Tokens are signature-verified and restricted to the exact repository, `main` ref and sender workflow. Requests without a valid token are rejected with HTTP 401.
-- No GitHub PAT, Cloudflare API token, shared bearer secret or private credential is stored in the repository or Worker.
+- The GitHub Fine-grained PAT used only for `workflow_dispatch` is stored as the Cloudflare Worker Secret `GITHUB_DISPATCH_TOKEN`; it is never stored in the repository, Worker source, plain-text variables or logs.
+- GitHub Actions uses OIDC to authenticate back to the Worker; no second shared bearer secret is required for this direction.
 - Only absolute HTTPS URLs on `stroy-materiali-24.ru` are submitted.
 
 ## Observed store characteristics (2026-11-30)
