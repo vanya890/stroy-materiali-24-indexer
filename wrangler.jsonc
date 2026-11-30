@@ -1,0 +1,31 @@
+{
+  "name": "insales-indexnow",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-30",
+  "workers_dev": true,
+  "vars": {
+    "INDEXNOW_SENDER": "github"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1,
+      "persist": true
+    },
+    "traces": {
+      "enabled": false,
+      "persist": false
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "STATE",
+      "id": "91066116f2274eeaa55a950e4ee477ce"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+}
