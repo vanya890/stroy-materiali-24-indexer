@@ -56,8 +56,10 @@ function makeToken(claimOverrides = {}) {
   const payload = Buffer.from(JSON.stringify({
     iss: "https://token.actions.githubusercontent.com",
     aud: "insales-indexnow-sender",
-    sub: "repo:" + REPO + ":ref:refs/heads/main",
+    sub: "repo:vanya890@19227465/stroy-materiali-24-indexer@1478002106:ref:refs/heads/main",
     repository: REPO,
+    repository_id: "1478002106",
+    repository_owner_id: "19227465",
     ref: "refs/heads/main",
     workflow_ref: WORKFLOW,
     iat: Math.floor(NOW / 1000) - 30,
@@ -83,6 +85,8 @@ test("GitHub OIDC token is accepted only for the expected repository, workflow, 
   assert.equal(claims.repository, REPO);
   for (const overrides of [
     { repository: "attacker/other" },
+    { repository_id: "999999" },
+    { repository_owner_id: "999999" },
     { workflow_ref: "attacker/other.yml@refs/heads/main" },
     { ref: "refs/heads/feature" },
     { aud: "wrong-audience" },
