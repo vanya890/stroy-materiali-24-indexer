@@ -1,0 +1,1 @@
+# stroy-materiali-24-indexer
