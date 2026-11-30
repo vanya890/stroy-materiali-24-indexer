@@ -20,6 +20,8 @@ export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 export const GITHUB_OIDC_AUDIENCE = "insales-indexnow-sender";
 export const GITHUB_OIDC_JWKS_URL = GITHUB_OIDC_ISSUER + "/.well-known/jwks";
 export const GITHUB_REPOSITORY = "vanya890/stroy-materiali-24-indexer";
+export const GITHUB_REPOSITORY_ID = "1478002106";
+export const GITHUB_OWNER_ID = "19227465";
 export const GITHUB_WORKFLOW_REF = GITHUB_REPOSITORY + "/.github/workflows/indexnow-sender.yml@refs/heads/main";
 export const GITHUB_LEASE_MS = 4 * 60 * 1000;
 export const GITHUB_JWKS_CACHE_MS = 6 * 60 * 60 * 1000;
@@ -476,17 +478,22 @@ export async function verifyGitHubOIDCToken(token, jwks, now = Date.now()) {
   const nowSeconds = Math.floor(now / 1000);
   const audienceMatches = claims.aud === GITHUB_OIDC_AUDIENCE ||
     (Array.isArray(claims.aud) && claims.aud.includes(GITHUB_OIDC_AUDIENCE));
-  const validClaims =
-    claims.iss === GITHUB_OIDC_ISSUER &&
-    audienceMatches &&
-    Number.isFinite(claims.exp) && claims.exp > nowSeconds &&
-    Number.isFinite(claims.nbf) && claims.nbf <= nowSeconds + 30 &&
-    claims.repository === GITHUB_REPOSITORY &&
-    claims.ref === "refs/heads/main" &&
-    claims.workflow_ref === GITHUB_WORKFLOW_REF &&
-    claims.sub === "repo:" + GITHUB_REPOSITORY + ":ref:refs/heads/main";
+  const failedClaims = [];
+  if (claims.iss !== GITHUB_OIDC_ISSUER) failedClaims.push("iss");
+  if (!audienceMatches) failedClaims.push("aud");
+  if (!Number.isFinite(claims.exp) || claims.exp <= nowSeconds) failedClaims.push("exp");
+  if (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || claims.nbf > nowSeconds + 30)) failedClaims.push("nbf");
+  if (claims.repository !== GITHUB_REPOSITORY) failedClaims.push("repository");
+  if (String(claims.repository_id) !== GITHUB_REPOSITORY_ID) failedClaims.push("repository_id");
+  if (String(claims.repository_owner_id) !== GITHUB_OWNER_ID) failedClaims.push("repository_owner_id");
+  if (claims.ref !== "refs/heads/main") failedClaims.push("ref");
+  if (claims.workflow_ref !== GITHUB_WORKFLOW_REF) failedClaims.push("workflow_ref");
+  const expectedSubject = "repo:vanya890@" + GITHUB_OWNER_ID + "/stroy-materiali-24-indexer@" + GITHUB_REPOSITORY_ID + ":ref:refs/heads/main";
+  if (claims.sub !== expectedSubject) failedClaims.push("sub");
 
-  if (!validClaims) throw new Error("GitHub OIDC token claims do not match the authorized workflow");
+  if (failedClaims.length > 0) {
+    throw new Error("GitHub OIDC token claims rejected: " + failedClaims.join(", "));
+  }
   return claims;
 }
 
@@ -877,7 +884,11 @@ export default {
       if (!state) return Response.json({ error: "Service unavailable" }, { status: 503 });
       try {
         await authorizeGitHubRequest(request, state, fetch);
-      } catch {
+      } catch (error) {
+        console.error(JSON.stringify({
+          event: "github_oidc_auth_failed",
+          message: String(error.message || error).slice(0, 300),
+        }));
         return Response.json({ error: "Unauthorized GitHub Actions identity" }, {
           status: 401,
           headers: { "Cache-Control": "no-store" },
