@@ -17,7 +17,7 @@ Notify IndexNow participants about real InSales content changes without repeated
 9. URLs are normalized by the WHATWG URL parser, which percent-encodes non-ASCII path/query characters.
 10. The pending job is persisted before any submission. One batch contains at most 10,000 URLs.
 11. GitHub Actions runs every five minutes (or manually), obtains a short-lived GitHub OIDC token, and calls the Worker claim endpoint.
-12. The Worker verifies the token signature against GitHub OIDC JWKS and validates the exact repository, `main` ref, workflow file, subject and audience. No shared secret or PAT is stored.
+12. The Worker verifies the token signature against GitHub OIDC JWKS and validates the exact repository name and immutable repository ID, `main` ref, workflow file, subject and audience. No shared secret or PAT is stored.
 13. The Worker returns one leased batch. The GitHub-hosted runner sends the IndexNow POST, then acknowledges the HTTP result to the Worker.
 14. On HTTP 200/202, the Worker advances the persisted batch cursor. On 429 or another failure, it preserves the pending batch and applies the existing Retry-After/backoff policy.
 15. After all batches receive protocol acceptance (200 or 202), the Worker commits the new snapshot and its ETag or five-minute fallback polling deadline. `Last-Modified` is stored for diagnostics only.
