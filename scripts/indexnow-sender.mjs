@@ -40,6 +40,17 @@ export async function runSender({
   log = message => console.log(message),
 } = {}) {
   const token = await getGitHubOIDCToken(env, fetchImpl);
+  const tokenClaims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+  log("GitHub OIDC identity: " + JSON.stringify({
+    iss: tokenClaims.iss,
+    aud: tokenClaims.aud,
+    sub: tokenClaims.sub,
+    repository: tokenClaims.repository,
+    ref: tokenClaims.ref,
+    workflow_ref: tokenClaims.workflow_ref,
+    exp: tokenClaims.exp,
+    nbf: tokenClaims.nbf,
+  }));
   const authorization = { Authorization: "Bearer " + token };
 
   const claimResponse = await fetchImpl(WORKER_URL + "/github/claim", {
