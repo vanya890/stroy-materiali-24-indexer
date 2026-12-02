@@ -602,6 +602,7 @@ export async function dispatchGitHubWorkflow(env, fetchImpl = fetch, now = Date.
       headers: {
         Accept: "application/vnd.github+json",
         Authorization: "Bearer " + env.GITHUB_DISPATCH_TOKEN.trim(),
+        "User-Agent": "stroy-materiali-24-indexer",
         "X-GitHub-Api-Version": "2026-03-10",
         "Content-Type": "application/json",
       },

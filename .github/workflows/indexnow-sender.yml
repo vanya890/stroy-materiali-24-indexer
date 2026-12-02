@@ -2,6 +2,8 @@ name: IndexNow sender
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 concurrency:
   group: indexnow-sender
@@ -24,4 +26,5 @@ jobs:
         run: npm test
 
       - name: Submit pending batch through GitHub egress
+        if: github.event_name == 'workflow_dispatch'
         run: node scripts/indexnow-sender.mjs
