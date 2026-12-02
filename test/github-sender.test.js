@@ -286,6 +286,7 @@ test("Cloudflare dispatches GitHub Actions only once for a pending batch", async
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, GITHUB_DISPATCH_URL);
   assert.equal(calls[0].options.method, "POST");
+  assert.equal(calls[0].options.headers["User-Agent"], "stroy-materiali-24-indexer");
   assert.equal(calls[0].options.headers.Authorization, "Bearer test-token");
   assert.deepEqual(JSON.parse(calls[0].options.body), { ref: "main" });
   const saved = JSON.parse(state.values.get(GITHUB_DISPATCH_KEY));
